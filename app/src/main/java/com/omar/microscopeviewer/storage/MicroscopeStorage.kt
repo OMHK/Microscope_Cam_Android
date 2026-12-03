@@ -1,0 +1,113 @@
+package com.omar.microscopeviewer.storage
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** [relativePath]/[displayName] is the human-readable save location, e.g.
+ *  "Pictures/MicroscopeViewer/20260908/20260908_163529.jpg". */
+data class CaptureResult(val uri: Uri, val relativePath: String, val displayName: String) {
+    val displayPath: String get() = "$relativePath/$displayName"
+}
+
+/**
+ * Session/project folder management + MediaStore writes (design doc
+ * Section 7 `storage` module, Section 9 naming convention). Phase 1 has no
+ * session/project UI yet (that's Phase 2), so every capture currently goes
+ * under a single date-based default session per Section 9's fallback rule.
+ *
+ * Writes via MediaStore rather than app-private storage so captures show up
+ * in the device's normal Files/Gallery apps, per Section 7 (there's no
+ * in-app gallery — the system one already covers browsing, per design
+ * discussion 2026-09-08: redundant to duplicate that). Branches on SDK_INT
+ * per Section 11 item 7: RELATIVE_PATH-based insert on API 29+ (scoped
+ * storage), legacy DATA-path insert below that (needs
+ * WRITE_EXTERNAL_STORAGE, declared maxSdkVersion=28 in the manifest).
+ */
+object MicroscopeStorage {
+
+    private const val RELATIVE_DIR = "Pictures/MicroscopeViewer"
+
+    fun defaultSessionName(): String = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+
+    /**
+     * Copies [sourceFile] (e.g. a temp/cache file the UVC library just
+     * wrote a JPEG to) into MediaStore under
+     * Pictures/MicroscopeViewer/<sessionName>/<timestamp>.jpg, then deletes
+     * the source.
+     */
+    fun insertCapture(
+        context: Context,
+        sourceFile: File,
+        sessionName: String = defaultSessionName()
+    ): CaptureResult {
+        val result = insertCapture(context, sessionName) { out ->
+            sourceFile.inputStream().use { it.copyTo(out) }
+        }
+        sourceFile.delete()
+        return result
+    }
+
+    /**
+     * JPEG-encodes [bitmap] directly into MediaStore — used for freeze-frame
+     * captures (design doc Section 6/12 step 3), where the frame shown on
+     * screen is a static Bitmap the app already grabbed, not the library's
+     * live stream, so there's no source file to copy from.
+     */
+    fun insertCapture(
+        context: Context,
+        bitmap: Bitmap,
+        sessionName: String = defaultSessionName()
+    ): CaptureResult = insertCapture(context, sessionName) { out ->
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+    }
+
+    private fun insertCapture(context: Context, sessionName: String, writeBytes: (OutputStream) -> Unit): CaptureResult {
+        val displayName = "${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.jpg"
+        val relativePath = "$RELATIVE_DIR/$sessionName"
+
+        val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
+            }
+            val inserted = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("MediaStore insert failed")
+            context.contentResolver.openOutputStream(inserted)?.use { writeBytes(it) }
+                ?: throw IOException("Could not open output stream for $inserted")
+            inserted
+        } else {
+            @Suppress("DEPRECATION")
+            val targetDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                "MicroscopeViewer/$sessionName"
+            )
+            if (!targetDir.exists() && !targetDir.mkdirs()) {
+                throw IOException("Could not create $targetDir")
+            }
+            val targetFile = File(targetDir, displayName)
+            targetFile.outputStream().use { writeBytes(it) }
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                @Suppress("DEPRECATION")
+                put(MediaStore.Images.Media.DATA, targetFile.absolutePath)
+            }
+            context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("MediaStore insert failed")
+        }
+
+        return CaptureResult(uri, relativePath, displayName)
+    }
+}

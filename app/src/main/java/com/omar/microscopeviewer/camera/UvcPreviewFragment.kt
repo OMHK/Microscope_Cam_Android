@@ -1,0 +1,392 @@
+package com.omar.microscopeviewer.camera
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Bundle
+import android.os.SystemClock
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import com.jiangdg.ausbc.MultiCameraClient
+import com.jiangdg.ausbc.base.CameraFragment
+import com.jiangdg.ausbc.callback.ICameraStateCallBack
+import com.jiangdg.ausbc.callback.ICaptureCallBack
+import com.jiangdg.ausbc.callback.IPreviewDataCallBack
+import com.jiangdg.ausbc.camera.bean.CameraRequest
+import com.jiangdg.ausbc.render.env.RotateType
+import com.jiangdg.ausbc.widget.AspectRatioTextureView
+import com.jiangdg.ausbc.widget.IAspectRatio
+import androidx.lifecycle.lifecycleScope
+import com.omar.microscopeviewer.storage.CaptureResult
+import com.omar.microscopeviewer.storage.MicroscopeStorage
+import com.omar.microscopeviewer.usb.UsbDeviceMonitor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * [MicroscopeSource] backed by `ernestp/AndroidUSBCamera` (libausbc), whose
+ * confirmed-current (v3.6.0) public entry point is the abstract
+ * `com.jiangdg.ausbc.base.CameraFragment` — a real Android Fragment, not a
+ * plain class, hence this is one too. Embedded into the Compose tree via
+ * `androidx.fragment.compose.AndroidFragment` in [com.omar.microscopeviewer.ui.MainActivity]
+ * (the officially supported Fragment-in-Compose interop, `fragment-compose`
+ * 1.9.0) rather than manual `FragmentContainerView` plumbing.
+ *
+ * USB device selection is delegated to [UsbDeviceMonitor]'s interface-class
+ * scan (see that file) rather than the library's own device enumeration —
+ * keeps "which device is the microscope" decided in one place, matching the
+ * `usb` module boundary from design doc Section 7.
+ */
+class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
+
+    private val usbMonitor: UsbDeviceMonitor by lazy { UsbDeviceMonitor(requireContext().applicationContext) }
+    private lateinit var previewView: AspectRatioTextureView
+    private lateinit var rootContainer: FrameLayout
+
+    // Non-null = the user explicitly chose this one via the device picker
+    // this session (MainActivity).
+    private var selectedDevice: UsbDevice? = null
+
+    // Priority: explicit pick this session > last device that streamed >
+    // first attached camera.
+    private fun targetDevice(): UsbDevice? =
+        selectedDevice ?: usbMonitor.trustedDevice() ?: usbMonitor.currentUvcDevice()
+
+    private val _state = MutableStateFlow<SourceState>(SourceState.Idle)
+    override val state: StateFlow<SourceState> = _state.asStateFlow()
+
+    override fun getRootView(inflater: LayoutInflater, container: ViewGroup?): View {
+        previewView = AspectRatioTextureView(requireContext()).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        rootContainer = FrameLayout(requireContext()).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            addView(previewView)
+        }
+        return rootContainer
+    }
+
+    override fun initView() {
+        super.initView()
+        if (::previewView.isInitialized && previewView.isAvailable) {
+            registerMultiCamera()
+        }
+    }
+
+    override fun getCameraView(): IAspectRatio = previewView
+
+    override fun getCameraViewContainer(): ViewGroup = rootContainer
+
+    private val resolutionStore: ResolutionStore by lazy { ResolutionStore(requireContext().applicationContext) }
+
+    // Picked from the menu but not yet proven to stream, keyed by camera.
+    // Kept in memory only until then, so a resolution that crashes the app
+    // isn't what the next launch opens with.
+    private val unsavedResolutions = mutableMapOf<String, Resolution>()
+
+    private val _resolution = MutableStateFlow(ResolutionState())
+    override val resolution: StateFlow<ResolutionState> = _resolution.asStateFlow()
+
+    private fun preferredResolution(device: UsbDevice): Resolution =
+        unsavedResolutions[resolutionStore.keyFor(device)]
+            ?: resolutionStore.load(device)
+            ?: highestMjpegResolution(requireContext().applicationContext, device)
+            ?: FALLBACK_RESOLUTION
+
+    // Called by the library on each connect, after it has set the current
+    // camera. A size the camera doesn't offer is replaced with the nearest
+    // one by the library itself.
+    override fun getCameraRequest(): CameraRequest {
+        val size = getCurrentCamera()?.getUsbDevice()?.let(::preferredResolution) ?: FALLBACK_RESOLUTION
+        return CameraRequest.Builder()
+            .setPreviewWidth(size.width)
+            .setPreviewHeight(size.height)
+            .setRenderMode(CameraRequest.RenderMode.NORMAL)
+            .setDefaultRotateType(RotateType.ANGLE_0)
+            .setAudioSource(CameraRequest.AudioSource.SOURCE_AUTO)
+            .setPreviewFormat(CameraRequest.PreviewFormat.FORMAT_MJPEG)
+            .setAspectRatioShow(true)
+            .create()
+    }
+
+    override fun setResolution(resolution: Resolution) {
+        // `current` is only set while a camera is open, with or without video.
+        val current = _resolution.value.current ?: return
+        if (resolution == current) return
+        val device = getCurrentCamera()?.getUsbDevice() ?: return
+        unsavedResolutions[resolutionStore.keyFor(device)] = resolution
+        _state.value = SourceState.Opening
+        // Closes the camera and reopens it about a second later.
+        updateResolution(resolution.width, resolution.height)
+        restartWatchdog()
+    }
+
+    override fun getDefaultCamera(): UsbDevice? = targetDevice()
+
+    override fun onCameraState(
+        self: MultiCameraClient.ICamera,
+        code: ICameraStateCallBack.State,
+        msg: String?
+    ) {
+        if (code != ICameraStateCallBack.State.OPENED) {
+            videoJob?.cancel()
+            _resolution.value = ResolutionState()
+        }
+        if (code == ICameraStateCallBack.State.ERROR) {
+            // Don't retry with a pick that just failed.
+            unsavedResolutions.remove(resolutionStore.keyFor(self.getUsbDevice()))
+        }
+        _state.value = when (code) {
+            ICameraStateCallBack.State.OPENED -> {
+                val opened = self.getCameraRequest()?.let { Resolution(it.previewWidth, it.previewHeight) }
+                _resolution.value = ResolutionState(
+                    current = opened,
+                    available = self.getAllPreviewSizes()
+                        .map { Resolution(it.width, it.height) }
+                        .distinct()
+                        .sortedByDescending { it.width * it.height }
+                )
+                frameCount = 0
+                lastFrameAt = 0L
+                self.addPreviewDataCallBack(frameListener)
+                watchVideo(self.getUsbDevice(), opened)
+                // Streaming is only reported once frames arrive.
+                SourceState.Opening
+            }
+            // CLOSED fires both for a genuine detach AND for a failed
+            // open (confirmed on real hardware: a fast power-cycle can
+            // return an empty UVC format list, which the library treats
+            // as a disconnect rather than an error). Distinguish by
+            // whether the device is still physically present, so the
+            // watchdog below knows whether there's anything to retry.
+            ICameraStateCallBack.State.CLOSED ->
+                if (usbMonitor.currentUvcDevice() != null) SourceState.Idle else SourceState.Disconnected
+            ICameraStateCallBack.State.ERROR -> SourceState.Error(msg ?: "unknown camera error")
+        }
+    }
+
+    // Every camera object the library has made, by USB device id.
+    private val cameras = mutableMapOf<Int, MultiCameraClient.ICamera>()
+
+    override fun generateCamera(ctx: Context, device: UsbDevice): MultiCameraClient.ICamera =
+        super.generateCamera(ctx, device).also { cameras[device.deviceId] = it }
+
+    // The library forgets an unplugged camera without closing it. Its preview
+    // thread then keeps hold of the screen surface, so the next camera's
+    // frames arrive but can't be drawn: a frozen picture.
+    private val detachReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val device = IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                ?: return
+            if (selectedDevice?.deviceId == device.deviceId) selectedDevice = null
+            val camera = cameras.remove(device.deviceId) ?: return
+            camera.closeCamera()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        ContextCompat.registerReceiver(
+            requireContext(),
+            detachReceiver,
+            IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    override fun onDestroy() {
+        requireContext().unregisterReceiver(detachReceiver)
+        super.onDestroy()
+    }
+
+    override fun onAttach(context: Context) {
+        super.onAttach(context)
+        if (usbMonitor.currentUvcDevice() == null) {
+            _state.value = SourceState.Disconnected
+        }
+    }
+
+    private var permissionWatchdog: Job? = null
+
+    // Runs for as long as a camera is open.
+    private var videoJob: Job? = null
+
+    // Written on the library's frame thread.
+    @Volatile private var frameCount = 0
+    @Volatile private var lastFrameAt = 0L
+
+    // Frames are the only proof of video: the library reports OPENED before
+    // any arrive, and also when none ever will. Only called for frames that
+    // match the requested size.
+    private val frameListener = object : IPreviewDataCallBack {
+        override fun onPreviewData(data: ByteArray?, width: Int, height: Int, format: IPreviewDataCallBack.DataFormat) {
+            lastFrameAt = SystemClock.elapsedRealtime()
+            frameCount++
+        }
+    }
+
+    private fun watchVideo(device: UsbDevice, opened: Resolution?) {
+        videoJob?.cancel()
+        videoJob = lifecycleScope.launch {
+            val openedAt = SystemClock.elapsedRealtime()
+            var flowingSince: Long? = null
+            var proven = false
+            while (isActive) {
+                delay(VIDEO_CHECK_MS)
+                val now = SystemClock.elapsedRealtime()
+                // Several frames, not one: the library keeps the last few
+                // for snapshots, and they must all be from this resolution.
+                if (frameCount >= MIN_FRAMES && now - lastFrameAt < STALL_MS) {
+                    _state.value = SourceState.Streaming
+                    val since = flowingSince ?: now.also { flowingSince = it }
+                    // The only place trust and a picked resolution are saved,
+                    // and only after sustained video: a saved camera or size
+                    // that crashes or shows nothing would be reopened on
+                    // every launch.
+                    if (!proven && now - since >= TRUST_AFTER_MS) {
+                        proven = true
+                        usbMonitor.markTrusted(device)
+                        val wasPicked = unsavedResolutions.remove(resolutionStore.keyFor(device)) != null
+                        if (wasPicked && opened != null) resolutionStore.save(device, opened)
+                    }
+                } else if (now - maxOf(openedAt, lastFrameAt) >= STALL_MS) {
+                    flowingSince = null
+                    _state.value = SourceState.NoVideo
+                }
+            }
+        }
+    }
+
+    // Confirmed-real bugs (design doc Section 11 item 8), both covered by
+    // the same retry: (a) a reconnect can change the M13's USB bus path,
+    // and libausbc's internal USBMonitor polls hasPermission() against a
+    // stale device reference forever without re-requesting — stuck in
+    // Opening permanently; (b) a fast power-cycle can return an empty
+    // format list, which the library treats as CLOSED (not ERROR) — see
+    // onCameraState above — leaving us stuck in Idle with the device still
+    // attached and nothing retrying.
+    //
+    // IMPORTANT: restartWatchdog() must be called on every explicit fresh
+    // attempt (start()/selectDevice()), not just once — otherwise this
+    // loop's independent timing can fire mid-attempt and interrupt a
+    // legitimately slow-but-succeeding open (real UVC re-enumeration after
+    // a power cycle can take a few seconds), forcing a reset-and-restart
+    // that makes it look stuck rather than just slow. Confirmed on real
+    // hardware: without the restart-per-attempt fix, "power off then on
+    // then re-select" took far longer than a bare open should.
+    private fun restartWatchdog() {
+        permissionWatchdog?.cancel()
+        permissionWatchdog = lifecycleScope.launch {
+            while (isActive) {
+                delay(WATCHDOG_INTERVAL_MS)
+                // Never re-request a camera that is already open.
+                if (videoJob?.isActive == true) continue
+                if (_state.value is SourceState.Opening || _state.value is SourceState.Idle) {
+                    targetDevice()?.let { requestPermission(it) }
+                }
+            }
+        }
+    }
+
+    override fun start() {
+        if (_state.value !is SourceState.Streaming) {
+            _state.value = SourceState.Opening
+        }
+        restartWatchdog()
+    }
+
+    override fun stop() {
+        permissionWatchdog?.cancel()
+        permissionWatchdog = null
+        videoJob?.cancel()
+        _state.value = SourceState.Idle
+    }
+
+    override fun availableDevices(): List<UsbDevice> = usbMonitor.listUvcDevices()
+
+    override fun selectDevice(device: UsbDevice) {
+        selectedDevice = device
+        _state.value = SourceState.Opening
+        requestPermission(device)
+        restartWatchdog()
+    }
+
+    override fun capture(onResult: (Result<CaptureResult>) -> Unit) {
+        if (_state.value !is SourceState.Streaming) {
+            onResult(Result.failure(IllegalStateException("Not streaming — nothing to capture")))
+            return
+        }
+        val tempFile = File(requireContext().cacheDir, "capture_${System.currentTimeMillis()}.jpg")
+        captureImage(object : ICaptureCallBack {
+            override fun onBegin() {}
+
+            override fun onError(error: String?) {
+                lifecycleScope.launch(Dispatchers.Main) {
+                    onResult(Result.failure(java.io.IOException(error ?: "capture failed")))
+                }
+            }
+
+            override fun onComplete(path: String?) {
+                lifecycleScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val file = path?.let(::File)?.takeIf { it.exists() } ?: tempFile
+                            MicroscopeStorage.insertCapture(requireContext().applicationContext, file)
+                        }
+                    }
+                    onResult(result)
+                }
+            }
+        }, tempFile.absolutePath)
+    }
+
+    // Asks for the video's own size: the plain `bitmap` property is the
+    // on-screen view size, which would downscale a 1920x1080 frame.
+    override fun currentFrameBitmap(): Bitmap? {
+        if (!::previewView.isInitialized) return null
+        val size = _resolution.value.current ?: return previewView.bitmap
+        return previewView.getBitmap(size.width, size.height)
+    }
+
+    // Named *Level, not get/setBrightness — CameraFragment's own methods
+    // of that name are final, so this can only call them, not override.
+    // Wrapped defensively: unconfirmed whether they throw or just no-op
+    // when called before the camera is open.
+    override fun getBrightnessLevel(): Int? = runCatching { getBrightness() }.getOrNull()
+    override fun setBrightnessLevel(value: Int) { runCatching { setBrightness(value) } }
+    override fun getContrastLevel(): Int? = runCatching { getContrast() }.getOrNull()
+    override fun setContrastLevel(value: Int) { runCatching { setContrast(value) } }
+
+    private companion object {
+        const val WATCHDOG_INTERVAL_MS = 8_000L
+        const val TRUST_AFTER_MS = 8_000L
+        const val VIDEO_CHECK_MS = 500L
+        const val STALL_MS = 5_000L
+        // More than the library's snapshot queue holds (5).
+        const val MIN_FRAMES = 8
+        // Only if the camera's own list can't be read.
+        val FALLBACK_RESOLUTION = Resolution(1280, 720)
+    }
+}

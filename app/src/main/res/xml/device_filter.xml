@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Best-effort auto-launch filter: USB class 14 (0x0E) = Video, per the USB
+  Video Class spec. This matches non-composite UVC cameras at the device
+  level, but most consumer UVC cameras (likely including the M13) declare
+  their top-level device class as "Miscellaneous" (0xEF) via an Interface
+  Association Descriptor and only expose the Video class per-interface —
+  which this manifest-level filter cannot see. If it doesn't match your
+  hardware, the app just won't auto-launch on attach; that's expected, not
+  a bug. The actual detection that matters (UsbDeviceMonitor.isUvcCamera)
+  scans interfaces at runtime and works regardless of whether this fires.
+-->
+<resources>
+    <usb-device class="14" />
+</resources>

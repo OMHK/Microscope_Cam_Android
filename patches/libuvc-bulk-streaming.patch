@@ -1,0 +1,170 @@
+diff --git a/libuvc/src/main/jni/libuvc/src/stream.c b/libuvc/src/main/jni/libuvc/src/stream.c
+index 2dda283..e9ef7d4 100644
+--- a/libuvc/src/main/jni/libuvc/src/stream.c
++++ b/libuvc/src/main/jni/libuvc/src/stream.c
+@@ -63,6 +63,9 @@
+ #include "libuvc/libuvc_internal.h"
+ #include <errno.h>
+ 
++// Upper bound on memory held by queued bulk transfers.
++#define LIBUVC_BULK_QUEUE_BYTES ((size_t)12 * 1024 * 1024)
++
+ uvc_frame_desc_t *uvc_find_frame_desc_stream(uvc_stream_handle_t *strmh,
+ 		uint16_t format_id, uint16_t frame_id);
+ uvc_frame_desc_t *uvc_find_frame_desc(uvc_device_handle_t *devh,
+@@ -730,9 +733,9 @@ static void _uvc_process_payload(uvc_stream_handle_t *strmh, const uint8_t *payl
+ 		if (UNLIKELY(header_info & UVC_STREAM_ERR)) {
+ //			strmh->bfh_err |= UVC_STREAM_ERR;
+ 			UVC_DEBUG("bad packet: error bit set");
+-			libusb_clear_halt(strmh->devh->usb_devh, strmh->stream_if->bEndpointAddress);
+-//			uvc_vc_get_error_code(strmh->devh, &vc_error_code, UVC_GET_CUR);
+-			uvc_vs_get_error_code(strmh->devh, &vs_error_code, UVC_GET_CUR);
++			// No clear halt here: this function handles bulk payloads, where
++			// that request tells the device to stop streaming. Leftover data
++			// just after a restart can look like a header with this bit set.
+ //			return;
+ 		}
+ 
+@@ -990,7 +993,10 @@ static void _uvc_stream_callback(struct libusb_transfer *transfer) {
+ 		// pass through to following lines
+ 	case LIBUSB_TRANSFER_CANCELLED:
+ 	case LIBUSB_TRANSFER_ERROR:
+-		libusb_clear_halt(strmh->devh->usb_devh, strmh->stream_if->bEndpointAddress);
++		// Bulk transfers being cancelled by a stop get their single clear halt
++		// from uvc_stream_stop, once none are left in flight.
++		if (transfer->num_iso_packets || transfer->status != LIBUSB_TRANSFER_CANCELLED)
++			libusb_clear_halt(strmh->devh->usb_devh, strmh->stream_if->bEndpointAddress);
+ 		UVC_DEBUG("not retrying transfer, status = %d", transfer->status);
+ //		MARK("not retrying transfer, status = %d", transfer->status);
+ //		_uvc_delete_transfer(transfer);
+@@ -1388,6 +1394,7 @@ uvc_error_t uvc_stream_start_bandwidth(uvc_stream_handle_t *strmh,
+ 	const struct libusb_interface *interface;
+ 	int interface_id;
+ 	char isochronous;
++	int num_transfers = LIBUVC_NUM_TRANSFER_BUFS;
+ 	uvc_frame_desc_t *frame_desc;
+ 	uvc_format_desc_t *format_desc;
+ 	uvc_stream_ctrl_t *ctrl;
+@@ -1568,7 +1575,14 @@ uvc_error_t uvc_stream_start_bandwidth(uvc_stream_handle_t *strmh,
+ 	} else {
+ 		MARK("bulk transfer mode");
+ 		/** prepare for bulk transfer */
+-		for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; ++transfer_id) {
++		// usbfs limits the memory held by queued transfers. Devices with large
++		// payloads (HDMI capture cards ask for ~3 MB) hit ENOMEM with all 10.
++		if (strmh->cur_ctrl.dwMaxPayloadTransferSize) {
++			const size_t fit = LIBUVC_BULK_QUEUE_BYTES / strmh->cur_ctrl.dwMaxPayloadTransferSize;
++			if (fit < (size_t)num_transfers) num_transfers = fit > 1 ? (int)fit : 1;
++		}
++		LOGI("bulk: %d transfers of %u bytes", num_transfers, strmh->cur_ctrl.dwMaxPayloadTransferSize);
++		for (transfer_id = 0; transfer_id < num_transfers; ++transfer_id) {
+ 			transfer = libusb_alloc_transfer(0);
+ 			strmh->transfers[transfer_id] = transfer;
+ 			strmh->transfer_bufs[transfer_id] = malloc(strmh->cur_ctrl.dwMaxPayloadTransferSize);
+@@ -1591,16 +1605,25 @@ uvc_error_t uvc_stream_start_bandwidth(uvc_stream_handle_t *strmh,
+ 		pthread_create(&strmh->cb_thread, NULL, _uvc_user_caller, (void*) strmh);
+ 	}
+ 	MARK("submit transfers");
+-	for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; transfer_id++) {
++	for (transfer_id = 0; transfer_id < num_transfers; transfer_id++) {
+ 		ret = libusb_submit_transfer(strmh->transfers[transfer_id]);
+ 		if (UNLIKELY(ret != UVC_SUCCESS)) {
+-			UVC_DEBUG("libusb_submit_transfer failed");
++			const int submit_errno = errno;
++			LOGE("submit failed: transfer=%d/%d ret=%d errno=%d iso=%d endpoint=0x%02x length=%d buffer=%p maxPayload=%u maxFrame=%u",
++				transfer_id, LIBUVC_NUM_TRANSFER_BUFS, ret, submit_errno, isochronous,
++				format_desc->parent->bEndpointAddress,
++				strmh->transfers[transfer_id]->length,
++				strmh->transfers[transfer_id]->buffer,
++				strmh->cur_ctrl.dwMaxPayloadTransferSize,
++				strmh->cur_ctrl.dwMaxVideoFrameSize);
+ 			break;
+ 		}
+ 	}
+ 
+ 	if (UNLIKELY(ret != UVC_SUCCESS)) {
+-		/** @todo clean up transfers and memory */
++		// Earlier transfers may still be in flight and the callback thread is
++		// already running: drain both before the caller closes the stream.
++		uvc_stream_stop(strmh);
+ 		goto fail;
+ 	}
+ 
+@@ -1793,6 +1816,19 @@ void uvc_stop_streaming(uvc_device_handle_t *devh) {
+ 	UVC_EXIT_VOID();
+ }
+ 
++/** @internal
++ * @brief Number of transfers not yet collected by their callback
++ */
++static int _uvc_pending_transfers(uvc_stream_handle_t *strmh) {
++	int pending = 0;
++	pthread_mutex_lock(&strmh->cb_mutex);
++	for (int i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
++		if (strmh->transfers[i]) pending++;
++	}
++	pthread_mutex_unlock(&strmh->cb_mutex);
++	return pending;
++}
++
+ /** @brief Stop stream.
+  * @ingroup streaming
+  *
+@@ -1807,7 +1843,10 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
+ 
+ 	if (!strmh) RETURN(UVC_SUCCESS, uvc_error_t);
+ 
+-	if (UNLIKELY(!strmh->running)) {
++	// `running` is also cleared by the transfer callback when the device is
++	// unplugged. The transfers and the user thread still have to be collected
++	// then, so only return early once there is nothing left of either.
++	if (UNLIKELY(!strmh->running && !strmh->user_cb && !_uvc_pending_transfers(strmh))) {
+ 		UVC_EXIT(UVC_ERROR_INVALID_PARAM);
+ 		RETURN(UVC_ERROR_INVALID_PARAM, uvc_error_t);
+ 	}
+@@ -1867,11 +1906,19 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
+ 	}
+ 	pthread_mutex_unlock(&strmh->cb_mutex);
+ 
+-	/** @todo stop the actual stream, camera side? */
++	// A bulk device (single altsetting) has no altsetting 0 to return to, so
++	// cancelling transfers doesn't tell it to stop; some then never send video
++	// again after a restart. Like Windows and Linux uvcvideo, clear the halt
++	// feature on the endpoint.
++	if (strmh->devh->info->config->interface[strmh->stream_if->bInterfaceNumber].num_altsetting <= 1) {
++		const int res = libusb_clear_halt(strmh->devh->usb_devh, strmh->stream_if->bEndpointAddress);
++		LOGI("bulk stop: clear halt on endpoint 0x%02x returned %d", strmh->stream_if->bEndpointAddress, res);
++	}
+ 
+ 	if (strmh->user_cb) {
+ 		/* wait for the thread to stop (triggered by LIBUSB_TRANSFER_CANCELLED transfer) */
+ 		pthread_join(strmh->cb_thread, NULL);
++		strmh->user_cb = NULL;	// joined: a second stop must not join again
+ 	}
+ 
+ 	RETURN(UVC_SUCCESS, uvc_error_t);
+@@ -1889,11 +1936,22 @@ void uvc_stream_close(uvc_stream_handle_t *strmh) {
+ 
+ 	if (!strmh) { UVC_EXIT_VOID() };
+ 
+-	if (strmh->running)
+-		uvc_stream_stop(strmh);
++	// Not only while running: see uvc_stream_stop. It returns at once when
++	// there is nothing left to do.
++	uvc_stream_stop(strmh);
+ 
+ 	uvc_release_if(strmh->devh, strmh->stream_if->bInterfaceNumber);
+ 
++	// uvc_stream_stop gives up after 1s. A transfer that is still outstanding
++	// will lock cb_mutex later, so leaking the stream beats freeing it.
++	const int pending = _uvc_pending_transfers(strmh);
++	if (UNLIKELY(pending)) {
++		LOGE("close: %d transfers still pending, leaking stream", pending);
++		DL_DELETE(strmh->devh->streams, strmh);
++		UVC_EXIT_VOID();
++		return;
++	}
++
+ 	if (strmh->frame.data) {
+ 		free(strmh->frame.data);
+ 		strmh->frame.data = NULL;

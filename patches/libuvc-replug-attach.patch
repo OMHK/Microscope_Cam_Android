@@ -1,0 +1,25 @@
+diff --git a/libuvc/src/main/java/com/jiangdg/usb/USBMonitor.java b/libuvc/src/main/java/com/jiangdg/usb/USBMonitor.java
+index 4898e30..96e3833 100644
+--- a/libuvc/src/main/java/com/jiangdg/usb/USBMonitor.java
++++ b/libuvc/src/main/java/com/jiangdg/usb/USBMonitor.java
+@@ -174,14 +174,12 @@ public final class USBMonitor {
+ 						", VendorId=" + device.getVendorId() + 
+ 						", ProductId=" + device.getProductId());
+ 
+-					// Check if the device matches our filters
+-					if (hasPermission(device)) {
+-						XLogWrapper.i(TAG, "onReceive: Already have permission for attached device, processing connection");
+-						processConnect(device);
+-					} else {
+-						XLogWrapper.i(TAG, "onReceive: Processing device attachment");
+-						processAttach(device);
+-					}
++					// Always report the attach, even when permission is already
++					// granted: listeners create their camera object in onAttach,
++					// so going straight to onConnect leaves the device ignored.
++					// The listener then requests permission, which connects.
++					XLogWrapper.i(TAG, "onReceive: Processing device attachment");
++					processAttach(device);
+ 				} else {
+ 					XLogWrapper.e(TAG, "onReceive: USB_DEVICE_ATTACHED with null device");
+ 				}
