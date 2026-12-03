@@ -39,7 +39,16 @@ android {
     // No composeOptions.kotlinCompilerExtensionVersion block: Kotlin 2.0+
     // (see root build.gradle.kts) uses the org.jetbrains.kotlin.plugin.compose
     // plugin applied above instead — that old property is a no-op under it.
+
+    // The license and third-party notices travel inside the APK.
+    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("licenseAssets"))
 }
+
+val copyLicenseAssets = tasks.register<Copy>("copyLicenseAssets") {
+    from(rootProject.file("LICENSE"), rootProject.file("THIRD_PARTY_NOTICES.txt"))
+    into(layout.buildDirectory.dir("licenseAssets"))
+}
+tasks.named("preBuild") { dependsOn(copyLicenseAssets) }
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")

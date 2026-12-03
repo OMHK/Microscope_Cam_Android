@@ -11,6 +11,8 @@ licence. Their full texts follow the list.
 
 2. UVCCamera (libUVCCamera.so and USB monitor classes)
    Copyright (c) 2014-2017 saki (t_saki@serenegiant.com). Apache License 2.0.
+   Modified for this app: jni/Application.mk, a build setting
+   (patches/libuvc-build-paths.patch).
 
 3. libuvc (libuvc.so)
    Copyright (C) 2010-2012 Ken Tossell; Android changes (C) 2014-2016 saki.
@@ -39,7 +41,7 @@ licence. Their full texts follow the list.
 SOURCE CODE FOR THE LGPL COMPONENTS
 
 The complete source of the camera library used to build the app, including
-libusb, LAME and the two patches already applied, is attached to the GitHub
+libusb, LAME and this project's patches already applied, is attached to the GitHub
 release as AndroidUSBCamera-3.6.0-patched-source.zip:
 https://github.com/OMHK/Microscope_Cam_Android/releases
 You may modify those libraries and rebuild the app with your versions; the

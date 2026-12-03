@@ -22,6 +22,7 @@ From `parent/`:
 git clone --branch 3.6.0 https://github.com/ernestp/AndroidUSBCamera.git
 git -C AndroidUSBCamera apply ../Microscope_Cam_Android/patches/libuvc-bulk-streaming.patch
 git -C AndroidUSBCamera apply ../Microscope_Cam_Android/patches/libuvc-replug-attach.patch
+git -C AndroidUSBCamera apply ../Microscope_Cam_Android/patches/libuvc-build-paths.patch
 ```
 
 Then, with Gradle 8.13, JDK 17 or newer and Android NDK 28.1.13356709:
@@ -42,6 +43,7 @@ The built app also contains third-party libraries under their own licenses,
 including the LGPL (libusb, LAME); see
 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The files in `patches/`
 change third-party source and follow the license of the file they change: BSD
-for libuvc's `stream.c`, Apache 2.0 for `USBMonitor.java`.
+for libuvc's `stream.c`, Apache 2.0 for `USBMonitor.java` and
+`Application.mk`.
 
 This software is based in part on the work of the Independent JPEG Group.
