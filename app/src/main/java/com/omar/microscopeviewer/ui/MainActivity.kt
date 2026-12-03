@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.hardware.usb.UsbDevice
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -60,6 +61,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.compose.AndroidFragment
+import com.omar.microscopeviewer.camera.RecordingState
 import com.omar.microscopeviewer.camera.Resolution
 import com.omar.microscopeviewer.camera.ResolutionState
 import com.omar.microscopeviewer.camera.SourceState
@@ -158,7 +160,19 @@ private fun LiveViewScreen() {
 
     var deviceMenuExpanded by remember { mutableStateOf(false) }
     var availableDevices by remember { mutableStateOf<List<UsbDevice>>(emptyList()) }
-    var savedAtPath by remember { mutableStateOf<String?>(null) }
+    // Dialog title to saved path.
+    var savedFile by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    val notRecordingFlow = remember { MutableStateFlow<RecordingState>(RecordingState.Idle) }
+    val recordingState by (fragmentRef?.recording ?: notRecordingFlow).collectAsState()
+    var recordedSeconds by remember { mutableStateOf(0L) }
+    LaunchedEffect(recordingState) {
+        val startedAt = (recordingState as? RecordingState.Recording)?.startedAt ?: return@LaunchedEffect
+        while (true) {
+            recordedSeconds = (SystemClock.elapsedRealtime() - startedAt) / 1000
+            delay(250)
+        }
+    }
 
     var frozenBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var scale by remember { mutableStateOf(1f) }
@@ -205,9 +219,32 @@ private fun LiveViewScreen() {
     }
 
     fun onCaptured(result: Result<CaptureResult>) {
-        result.onSuccess { savedAtPath = it.displayPath }
+        result.onSuccess { savedFile = "Snapshot saved" to it.displayPath }
         result.onFailure {
             Toast.makeText(context, "Capture failed: ${it.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val canRecord = recordingState is RecordingState.Recording ||
+        (recordingState == RecordingState.Idle && sourceState is SourceState.Streaming)
+    val recordLabel = when (recordingState) {
+        RecordingState.Idle -> "Record"
+        RecordingState.Starting -> "Starting…"
+        is RecordingState.Recording -> "Stop ${formatDuration(recordedSeconds)}"
+        RecordingState.Saving -> "Saving…"
+    }
+
+    fun toggleRecording() {
+        if (recordingState is RecordingState.Recording) {
+            fragmentRef?.stopRecording()
+        } else {
+            recordedSeconds = 0
+            fragmentRef?.startRecording { result ->
+                result.onSuccess { savedFile = "Video saved" to it.displayPath }
+                result.onFailure {
+                    Toast.makeText(context, "Recording failed: ${it.message}", Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
@@ -257,7 +294,7 @@ private fun LiveViewScreen() {
                 Box {
                     TextButton(
                         onClick = { resolutionMenuExpanded = true },
-                        enabled = resolutionState.available.isNotEmpty()
+                        enabled = resolutionState.available.isNotEmpty() && recordingState == RecordingState.Idle
                     ) {
                         Text(resolutionState.current?.describe() ?: "Resolution")
                     }
@@ -285,10 +322,13 @@ private fun LiveViewScreen() {
                 }
 
                 Box {
-                    TextButton(onClick = {
-                        availableDevices = fragmentRef?.availableDevices() ?: emptyList()
-                        deviceMenuExpanded = true
-                    }) {
+                    TextButton(
+                        onClick = {
+                            availableDevices = fragmentRef?.availableDevices() ?: emptyList()
+                            deviceMenuExpanded = true
+                        },
+                        enabled = recordingState == RecordingState.Idle
+                    ) {
                         Text("Select Camera")
                     }
                     DropdownMenu(
@@ -378,6 +418,19 @@ private fun LiveViewScreen() {
                 }
             }
 
+            // Stays up in full screen after the buttons hide.
+            if (recordingState is RecordingState.Recording) {
+                Text(
+                    text = "● REC ${formatDuration(recordedSeconds)}",
+                    color = Color(0xFFFF5252),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(12.dp)
+                        .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+            }
+
             if (isFullscreen && overlayVisible) {
                 Row(
                     modifier = Modifier
@@ -393,6 +446,9 @@ private fun LiveViewScreen() {
                     TextButton(onClick = ::takeSnapshot, enabled = canCapture, colors = colors) {
                         Text("Capture")
                     }
+                    TextButton(onClick = ::toggleRecording, enabled = canRecord, colors = colors) {
+                        Text(recordLabel)
+                    }
                     TextButton(onClick = { setFullscreen(false) }, colors = colors) {
                         Text("Exit Full Screen")
                     }
@@ -401,28 +457,43 @@ private fun LiveViewScreen() {
         }
 
         if (!isFullscreen) {
-            Button(
-                onClick = ::takeSnapshot,
-                enabled = canCapture,
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Capture")
+                Button(onClick = ::takeSnapshot, enabled = canCapture, modifier = Modifier.weight(1f)) {
+                    Text("Capture")
+                }
+                Button(
+                    onClick = ::toggleRecording,
+                    enabled = canRecord,
+                    colors = if (recordingState is RecordingState.Recording) {
+                        ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    } else {
+                        ButtonDefaults.buttonColors()
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(recordLabel)
+                }
             }
         }
     }
 
-    val savedPath = savedAtPath
-    if (savedPath != null) {
+    val saved = savedFile
+    if (saved != null) {
         AlertDialog(
-            onDismissRequest = { savedAtPath = null },
+            onDismissRequest = { savedFile = null },
             confirmButton = {
-                TextButton(onClick = { savedAtPath = null }) { Text("OK") }
+                TextButton(onClick = { savedFile = null }) { Text("OK") }
             },
-            title = { Text("Snapshot saved") },
-            text = { Text(savedPath) }
+            title = { Text(saved.first) },
+            text = { Text(saved.second) }
         )
     }
 }
+
+private fun formatDuration(seconds: Long): String = "%d:%02d".format(seconds / 60, seconds % 60)
 
 private fun Resolution.describe(): String = "$width×$height"
 

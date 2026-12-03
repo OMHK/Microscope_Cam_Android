@@ -72,20 +72,55 @@ object MicroscopeStorage {
         bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
     }
 
-    private fun insertCapture(context: Context, sessionName: String, writeBytes: (OutputStream) -> Unit): CaptureResult {
-        val displayName = "${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.jpg"
+    /**
+     * Copies a finished MP4 into the same folder as the snapshots, named for
+     * when recording started. The caller owns [sourceFile].
+     */
+    fun insertVideo(
+        context: Context,
+        sourceFile: File,
+        startedOn: Date,
+        sessionName: String = defaultSessionName()
+    ): CaptureResult = insert(
+        context, sessionName, startedOn, "mp4", "video/mp4", MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+    ) { out -> sourceFile.inputStream().use { it.copyTo(out) } }
+
+    private fun insertCapture(context: Context, sessionName: String, writeBytes: (OutputStream) -> Unit): CaptureResult =
+        insert(
+            context, sessionName, Date(), "jpg", "image/jpeg", MediaStore.Images.Media.EXTERNAL_CONTENT_URI, writeBytes
+        )
+
+    private fun insert(
+        context: Context,
+        sessionName: String,
+        takenOn: Date,
+        extension: String,
+        mimeType: String,
+        collection: Uri,
+        writeBytes: (OutputStream) -> Unit
+    ): CaptureResult {
+        val displayName = "${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(takenOn)}.$extension"
         val relativePath = "$RELATIVE_DIR/$sessionName"
 
         val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                // Hidden from other apps until fully written.
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            val inserted = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            val inserted = context.contentResolver.insert(collection, values)
                 ?: throw IOException("MediaStore insert failed")
-            context.contentResolver.openOutputStream(inserted)?.use { writeBytes(it) }
-                ?: throw IOException("Could not open output stream for $inserted")
+            try {
+                context.contentResolver.openOutputStream(inserted)?.use { writeBytes(it) }
+                    ?: throw IOException("Could not open output stream for $inserted")
+                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                context.contentResolver.update(inserted, done, null, null)
+            } catch (e: Exception) {
+                context.contentResolver.delete(inserted, null, null)
+                throw e
+            }
             inserted
         } else {
             @Suppress("DEPRECATION")
@@ -99,12 +134,12 @@ object MicroscopeStorage {
             val targetFile = File(targetDir, displayName)
             targetFile.outputStream().use { writeBytes(it) }
             val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 @Suppress("DEPRECATION")
-                put(MediaStore.Images.Media.DATA, targetFile.absolutePath)
+                put(MediaStore.MediaColumns.DATA, targetFile.absolutePath)
             }
-            context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            context.contentResolver.insert(collection, values)
                 ?: throw IOException("MediaStore insert failed")
         }
 

@@ -503,6 +503,14 @@ picked/created one.
    2026-09-08**: see Section 11 item 1. Confirmed non-functional on the
    M13; UI removed, plumbing kept for a possible future camera. Skip
    straight to step 5.
-5. Video recording
+5. Video recording — **built 2026-12-04, not yet tested on hardware.**
+   Record button (toolbar row and full screen) using `libausbc`'s H.264
+   `captureVideoStart()`; silent MP4 (`AudioSource.NONE`) written to cache,
+   then copied to `Pictures/MicroscopeViewer/<date>/<start time>.mp4`.
+   Resolution and camera pickers are disabled while recording. Snapshots
+   during recording are taken from the `TextureView`, because the library's
+   encoder rewrites the shared NV21 buffers in place. To test: playback,
+   colors and size; snapshot while recording; a second recording; full
+   screen; leaving the app and unplugging mid-recording; the capture card.
 6. Session/project organization + overlays
 7. Reconnect handling, settings screen, polish

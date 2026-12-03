@@ -35,13 +35,35 @@ data class ResolutionState(
     val available: List<Resolution> = emptyList()
 )
 
+sealed interface RecordingState {
+    data object Idle : RecordingState
+    /** Asked to record; the first encoded frame hasn't been written yet. */
+    data object Starting : RecordingState
+    /** [startedAt] is on the `SystemClock.elapsedRealtime()` clock. */
+    data class Recording(val startedAt: Long) : RecordingState
+    data object Saving : RecordingState
+}
+
 interface MicroscopeSource {
     val state: StateFlow<SourceState>
 
     val resolution: StateFlow<ResolutionState>
 
+    val recording: StateFlow<RecordingState>
+
     /**
-     * Restarts the stream at [resolution]. Ignored unless a camera is open.
+     * Records the live feed to an MP4: full frame at the current resolution,
+     * no audio. Ends on [stopRecording], or by itself if the camera goes away.
+     * [onFinished] is called once, on the main thread, with the saved file or
+     * the failure. Ignored while a recording is already in progress.
+     */
+    fun startRecording(onFinished: (Result<CaptureResult>) -> Unit)
+
+    fun stopRecording()
+
+    /**
+     * Restarts the stream at [resolution]. Ignored unless a camera is open,
+     * and while recording.
      * The choice is remembered for this camera once it has streamed for a while.
      */
     fun setResolution(resolution: Resolution)

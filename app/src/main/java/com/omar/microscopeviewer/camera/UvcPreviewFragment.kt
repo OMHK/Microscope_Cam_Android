@@ -8,6 +8,8 @@ import android.graphics.Bitmap
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
@@ -38,6 +40,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
+import java.util.Date
+import kotlin.concurrent.thread
 
 /**
  * [MicroscopeSource] backed by `ernestp/AndroidUSBCamera` (libausbc), whose
@@ -125,13 +130,16 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
             .setPreviewHeight(size.height)
             .setRenderMode(CameraRequest.RenderMode.NORMAL)
             .setDefaultRotateType(RotateType.ANGLE_0)
-            .setAudioSource(CameraRequest.AudioSource.SOURCE_AUTO)
+            // Silent video. With an audio source, a recording doesn't start
+            // until audio arrives too.
+            .setAudioSource(CameraRequest.AudioSource.NONE)
             .setPreviewFormat(CameraRequest.PreviewFormat.FORMAT_MJPEG)
             .setAspectRatioShow(true)
             .create()
     }
 
     override fun setResolution(resolution: Resolution) {
+        if (_recording.value != RecordingState.Idle) return
         // `current` is only set while a camera is open, with or without video.
         val current = _resolution.value.current ?: return
         if (resolution == current) return
@@ -208,6 +216,9 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Left behind if the process died mid-recording; unplayable.
+        requireContext().cacheDir.listFiles { file -> file.name.startsWith(RECORDING_PREFIX) }
+            ?.forEach { it.delete() }
         ContextCompat.registerReceiver(
             requireContext(),
             detachReceiver,
@@ -333,9 +344,116 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
         restartWatchdog()
     }
 
+    private val _recording = MutableStateFlow<RecordingState>(RecordingState.Idle)
+    override val recording: StateFlow<RecordingState> = _recording.asStateFlow()
+
+    private class VideoSession(
+        val appContext: Context,
+        val file: File,
+        val startedOn: Date,
+        val onFinished: (Result<CaptureResult>) -> Unit
+    ) {
+        // Set once the library has reported how the file ended.
+        var ended = false
+    }
+
+    // Main thread only. The library's callbacks and the timeouts go through
+    // this handler rather than lifecycleScope: closing the app also ends a
+    // recording, and the file still has to be saved then.
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var videoSession: VideoSession? = null
+
+    override fun startRecording(onFinished: (Result<CaptureResult>) -> Unit) {
+        if (videoSession != null) return
+        if (_state.value !is SourceState.Streaming) {
+            onFinished(Result.failure(IllegalStateException("Not streaming — nothing to record")))
+            return
+        }
+        val appContext = requireContext().applicationContext
+        // The library appends ".mp4" to the path it's given.
+        val basePath = File(appContext.cacheDir, "$RECORDING_PREFIX${System.currentTimeMillis()}").absolutePath
+        val session = VideoSession(appContext, File("$basePath.mp4"), Date(), onFinished)
+        videoSession = session
+        _recording.value = RecordingState.Starting
+        captureVideoStart(object : ICaptureCallBack {
+            override fun onBegin() {
+                mainHandler.post {
+                    if (videoSession === session && _recording.value == RecordingState.Starting) {
+                        _recording.value = RecordingState.Recording(SystemClock.elapsedRealtime())
+                    }
+                }
+            }
+
+            override fun onError(error: String?) {
+                mainHandler.post { failRecording(session, error ?: "recording failed") }
+            }
+
+            // Also called when the camera closes mid-recording.
+            override fun onComplete(path: String?) {
+                mainHandler.post { saveRecording(session) }
+            }
+        }, basePath)
+        mainHandler.postDelayed({
+            if (videoSession === session && _recording.value == RecordingState.Starting) {
+                captureVideoStop()
+                failRecording(session, "the recorder didn't start")
+            }
+        }, RECORD_START_TIMEOUT_MS)
+    }
+
+    override fun stopRecording() {
+        val session = videoSession ?: return
+        if (_recording.value !is RecordingState.Recording) return
+        _recording.value = RecordingState.Saving
+        captureVideoStop()
+        mainHandler.postDelayed({ failRecording(session, "the recorder didn't finish") }, RECORD_STOP_TIMEOUT_MS)
+    }
+
+    private fun failRecording(session: VideoSession, reason: String) {
+        if (videoSession !== session || session.ended) return
+        session.ended = true
+        session.file.delete()
+        endSession(session, Result.failure(IOException(reason)))
+    }
+
+    private fun saveRecording(session: VideoSession) {
+        if (videoSession !== session || session.ended) return
+        session.ended = true
+        _recording.value = RecordingState.Saving
+        thread(name = "save-recording") {
+            val result = runCatching {
+                MicroscopeStorage.insertVideo(session.appContext, session.file, session.startedOn)
+            }
+            session.file.delete()
+            mainHandler.post { endSession(session, result) }
+        }
+    }
+
+    private fun endSession(session: VideoSession, result: Result<CaptureResult>) {
+        videoSession = null
+        _recording.value = RecordingState.Idle
+        session.onFinished(result)
+    }
+
     override fun capture(onResult: (Result<CaptureResult>) -> Unit) {
         if (_state.value !is SourceState.Streaming) {
             onResult(Result.failure(IllegalStateException("Not streaming — nothing to capture")))
+            return
+        }
+        // While recording, the encoder rewrites the library's frame buffers in
+        // place (swapping the colour bytes), so take the picture off the screen.
+        if (videoSession != null) {
+            val bitmap = currentFrameBitmap()
+            if (bitmap == null) {
+                onResult(Result.failure(IllegalStateException("No frame on screen")))
+                return
+            }
+            val appContext = requireContext().applicationContext
+            lifecycleScope.launch {
+                onResult(withContext(Dispatchers.IO) {
+                    runCatching { MicroscopeStorage.insertCapture(appContext, bitmap) }
+                })
+            }
             return
         }
         val tempFile = File(requireContext().cacheDir, "capture_${System.currentTimeMillis()}.jpg")
@@ -388,5 +506,8 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
         const val MIN_FRAMES = 8
         // Only if the camera's own list can't be read.
         val FALLBACK_RESOLUTION = Resolution(1280, 720)
+        const val RECORDING_PREFIX = "recording_"
+        const val RECORD_START_TIMEOUT_MS = 5_000L
+        const val RECORD_STOP_TIMEOUT_MS = 10_000L
     }
 }
