@@ -33,3 +33,15 @@ gradle -p Microscope_Cam_Android :app:assembleDebug
 
 Each folder needs a `local.properties` pointing at your Android SDK
 (`sdk.dir=...`).
+
+## License
+
+The app's own code is released under the [MIT License](LICENSE).
+
+The built app also contains third-party libraries under their own licenses,
+including the LGPL (libusb, LAME); see
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The files in `patches/`
+change third-party source and follow the license of the file they change: BSD
+for libuvc's `stream.c`, Apache 2.0 for `USBMonitor.java`.
+
+This software is based in part on the work of the Independent JPEG Group.
