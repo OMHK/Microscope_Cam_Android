@@ -503,14 +503,22 @@ picked/created one.
    2026-09-08**: see Section 11 item 1. Confirmed non-functional on the
    M13; UI removed, plumbing kept for a possible future camera. Skip
    straight to step 5.
-5. Video recording — **built 2026-12-04, not yet tested on hardware.**
+5. Video recording — **built 2026-12-04, tested on the capture card.**
    Record button (toolbar row and full screen) using `libausbc`'s H.264
    `captureVideoStart()`; silent MP4 (`AudioSource.NONE`) written to cache,
    then copied to `Pictures/MicroscopeViewer/<date>/<start time>.mp4`.
    Resolution and camera pickers are disabled while recording. Snapshots
    during recording are taken from the `TextureView`, because the library's
-   encoder rewrites the shared NV21 buffers in place. To test: playback,
-   colors and size; snapshot while recording; a second recording; full
-   screen; leaving the app and unplugging mid-recording; the capture card.
+   encoder rewrites the shared NV21 buffers in place.
+   - Verified: 1920×1080 H.264 files decode without errors, colors match a
+     snapshot; snapshot while recording; repeated recordings; record and
+     stop in full screen.
+   - Leaving the app mid-recording first kept recording in the background.
+     Fixed with `onStop()` in `UvcPreviewFragment`; verified twice with
+     Home (file saved while in background, dialog shown on return).
+   - Frame rate is set by the preview pipeline, not the encoder: on the
+     bench tablet about 13 fps at 1920×1080 and 25 fps at 1280×720, with or
+     without recording.
+   - Not yet tested: unplugging mid-recording; recording from the M13.
 6. Session/project organization + overlays
 7. Reconnect handling, settings screen, polish

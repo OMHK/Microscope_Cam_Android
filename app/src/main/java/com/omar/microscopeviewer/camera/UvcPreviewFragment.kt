@@ -409,6 +409,19 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
         mainHandler.postDelayed({ failRecording(session, "the recorder didn't finish") }, RECORD_STOP_TIMEOUT_MS)
     }
 
+    // The camera keeps running in the background, so a recording would carry
+    // on unseen, and be lost if Android then ended the app.
+    override fun onStop() {
+        val session = videoSession
+        if (session != null && _recording.value == RecordingState.Starting) {
+            captureVideoStop()
+            failRecording(session, "the app was left before recording began")
+        } else {
+            stopRecording()
+        }
+        super.onStop()
+    }
+
     private fun failRecording(session: VideoSession, reason: String) {
         if (videoSession !== session || session.ended) return
         session.ended = true
