@@ -1,0 +1,216 @@
+diff --git a/libuvc/src/main/jni/UVCCamera/UVCPreview.cpp b/libuvc/src/main/jni/UVCCamera/UVCPreview.cpp
+index 584cb40..c5a2083 100644
+--- a/libuvc/src/main/jni/UVCCamera/UVCPreview.cpp
++++ b/libuvc/src/main/jni/UVCCamera/UVCPreview.cpp
+@@ -39,6 +39,7 @@
+ 
+ #include "utilbase.h"
+ #include "UVCPreview.h"
++#include "../libuvc/src/convert-neon.h"
+ #include "libuvc_internal.h"
+ 
+ #define	LOCAL_DEBUG 0
+@@ -644,6 +645,29 @@ int copyToSurface(uvc_frame_t *frame, ANativeWindow **window) {
+ 	return result; //RETURN(result, int);
+ }
+ 
++#if defined(__ARM_NEON)
++// Added for Microscope Viewer: converts a YUYV frame straight into the window,
++// saving a full-frame RGBX buffer and its copy. False = take the normal path.
++static bool drawYuyvDirect(uvc_frame_t *frame, ANativeWindow *window) {
++	if (frame->frame_format != UVC_FRAME_FORMAT_YUYV || (frame->width % 16)
++			|| (size_t)frame->step * frame->height > frame->data_bytes)
++		return false;
++	ANativeWindow_Buffer buffer;
++	if (UNLIKELY(ANativeWindow_lock(window, &buffer, NULL) != 0))
++		return false;
++	const bool fits = buffer.stride >= (int)frame->width
++		&& buffer.width >= (int)frame->width && buffer.height >= (int)frame->height;
++	if (LIKELY(fits)) {
++		for (uint32_t row = 0; row < frame->height; row++)
++			neon_yuyv_to_rgbx_row((const uint8_t *)frame->data + frame->step * row,
++				(uint8_t *)buffer.bits + (size_t)buffer.stride * PREVIEW_PIXEL_BYTES * row,
++				frame->width);
++	}
++	ANativeWindow_unlockAndPost(window);
++	return fits;
++}
++#endif
++
+ // changed to return original frame instead of returning converted frame even if convert_func is not null.
+ uvc_frame_t *UVCPreview::draw_preview_one(uvc_frame_t *frame, ANativeWindow **window, convFunc_t convert_func, int pixcelBytes) {
+ 	// ENTER();
+@@ -654,6 +678,15 @@ uvc_frame_t *UVCPreview::draw_preview_one(uvc_frame_t *frame, ANativeWindow **wi
+ 		b = *window != NULL;
+ 	}
+ 	pthread_mutex_unlock(&preview_mutex);
++#if defined(__ARM_NEON)
++	if (LIKELY(b) && convert_func == uvc_any2rgbx) {
++		pthread_mutex_lock(&preview_mutex);
++		const bool drawn = *window && drawYuyvDirect(frame, *window);
++		pthread_mutex_unlock(&preview_mutex);
++		if (LIKELY(drawn))
++			return frame;
++	}
++#endif
+ 	if (LIKELY(b)) {
+ 		uvc_frame_t *converted;
+ 		if (convert_func) {
+diff --git a/libuvc/src/main/jni/libuvc/src/convert-neon.h b/libuvc/src/main/jni/libuvc/src/convert-neon.h
+new file mode 100644
+index 0000000..a6ce11e
+--- /dev/null
++++ b/libuvc/src/main/jni/libuvc/src/convert-neon.h
+@@ -0,0 +1,81 @@
++/*
++ * Added for Microscope Viewer: NEON versions of the per-pixel loops on the
++ * MJPEG preview path. Each gives byte-for-byte the same result as the C loop
++ * it replaces. All of them need a width that is a multiple of 16.
++ *
++ * Provided under the same BSD license as the rest of libuvc.
++ */
++#ifndef CONVERT_NEON_H
++#define CONVERT_NEON_H
++#if defined(__ARM_NEON)
++
++#include <arm_neon.h>
++#include <stdint.h>
++
++static inline uint8x16_t neon_interleave(uint8x8_t even, uint8x8_t odd) {
++	const uint8x8x2_t z = vzip_u8(even, odd);
++	return vcombine_u8(z.val[0], z.val[1]);
++}
++
++#define NEON_SCALE(lo, hi) vcombine_s16(vshrn_n_s32(lo, 14), vshrn_n_s32(hi, 14))
++
++/* One row of YUYV to RGBX, with the fixed-point factors of IYUYV2RGBX_2. */
++static inline void neon_yuyv_to_rgbx_row(const uint8_t *src, uint8_t *dst, int width) {
++	int x;
++	for (x = 0; x < width; x += 16, src += 32, dst += 64) {
++		const uint8x8x4_t in = vld4_u8(src); /* y0, u, y1, v */
++		const int16x8_t u = vreinterpretq_s16_u16(vsubl_u8(in.val[1], vdup_n_u8(128)));
++		const int16x8_t v = vreinterpretq_s16_u16(vsubl_u8(in.val[3], vdup_n_u8(128)));
++		const int16x8_t r = NEON_SCALE(
++			vmull_n_s16(vget_low_s16(v), 22987),
++			vmull_n_s16(vget_high_s16(v), 22987));
++		const int16x8_t g = NEON_SCALE(
++			vmlal_n_s16(vmull_n_s16(vget_low_s16(u), -5636), vget_low_s16(v), -11698),
++			vmlal_n_s16(vmull_n_s16(vget_high_s16(u), -5636), vget_high_s16(v), -11698));
++		const int16x8_t b = NEON_SCALE(
++			vmull_n_s16(vget_low_s16(u), 29049),
++			vmull_n_s16(vget_high_s16(u), 29049));
++		const int16x8_t y0 = vreinterpretq_s16_u16(vmovl_u8(in.val[0]));
++		const int16x8_t y1 = vreinterpretq_s16_u16(vmovl_u8(in.val[2]));
++		uint8x16x4_t out;
++		out.val[0] = neon_interleave(vqmovun_s16(vaddq_s16(y0, r)), vqmovun_s16(vaddq_s16(y1, r)));
++		out.val[1] = neon_interleave(vqmovun_s16(vaddq_s16(y0, g)), vqmovun_s16(vaddq_s16(y1, g)));
++		out.val[2] = neon_interleave(vqmovun_s16(vaddq_s16(y0, b)), vqmovun_s16(vaddq_s16(y1, b)));
++		out.val[3] = vdupq_n_u8(0xff);
++		vst4q_u8(dst, out);
++	}
++}
++
++/* One row of 3-byte YCbCr (as libjpeg writes it) to YUYV. */
++static inline void neon_ycbcr_to_yuyv_row(const uint8_t *src, uint8_t *dst, int width) {
++	int x;
++	for (x = 0; x < width; x += 16, src += 48, dst += 32) {
++		const uint8x16x3_t in = vld3q_u8(src);
++		const uint8x8x2_t y = vuzp_u8(vget_low_u8(in.val[0]), vget_high_u8(in.val[0]));
++		uint8x8x4_t out;
++		out.val[0] = y.val[0];
++		out.val[1] = vshrn_n_u16(vpaddlq_u8(in.val[1]), 1);
++		out.val[2] = y.val[1];
++		out.val[3] = vshrn_n_u16(vpaddlq_u8(in.val[2]), 1);
++		vst4_u8(dst, out);
++	}
++}
++
++/* Two rows of YUYV to two luma rows and one row of V,U pairs, taking the
++ * colour from the first row, as uvc_yuyv2iyuv420SP does. */
++static inline void neon_yuyv_to_nv21_rows(const uint8_t *src0, const uint8_t *src1,
++		uint8_t *y0, uint8_t *y1, uint8_t *vu, int width) {
++	int x;
++	for (x = 0; x < width; x += 16, src0 += 32, src1 += 32, y0 += 16, y1 += 16, vu += 16) {
++		const uint8x8x4_t top = vld4_u8(src0);
++		uint8x8x2_t colour;
++		vst1q_u8(y0, neon_interleave(top.val[0], top.val[2]));
++		colour.val[0] = top.val[3];
++		colour.val[1] = top.val[1];
++		vst2_u8(vu, colour);
++		vst1q_u8(y1, vld2q_u8(src1).val[0]);
++	}
++}
++
++#endif /* __ARM_NEON */
++#endif /* CONVERT_NEON_H */
+diff --git a/libuvc/src/main/jni/libuvc/src/frame-mjpeg.c b/libuvc/src/main/jni/libuvc/src/frame-mjpeg.c
+index da275ef..0c3faa1 100644
+--- a/libuvc/src/main/jni/libuvc/src/frame-mjpeg.c
++++ b/libuvc/src/main/jni/libuvc/src/frame-mjpeg.c
+@@ -41,6 +41,7 @@
+  */
+ #include "libuvc/libuvc.h"
+ #include "libuvc/libuvc_internal.h"
++#include "convert-neon.h"
+ #include <jpeglib.h>
+ #include <setjmp.h>
+ 
+@@ -529,6 +530,12 @@ uvc_error_t uvc_mjpeg2yuyv(uvc_frame_t *in, uvc_frame_t *out) {
+ 			for (j = 0; j < num_scanlines; j++) {
+ 				yuyv = data + (lines_read + j) * out_step;
+ 				ycbcr = buffer[j];
++#if defined(__ARM_NEON)
++				if (!(out->width % 16)) {
++					neon_ycbcr_to_yuyv_row(ycbcr, yuyv, out->width);
++					continue;
++				}
++#endif
+ 				for (i = 0; i < row_stride; i += 24) {	// step by YCbCr x 8 pixels = 3 x 8 bytes
+ 					YCbCr_YUYV_2(ycbcr + i, yuyv);
+ 					YCbCr_YUYV_2(ycbcr + i + 6, yuyv);
+diff --git a/libuvc/src/main/jni/libuvc/src/frame.c b/libuvc/src/main/jni/libuvc/src/frame.c
+index 27e5ad7..9da6982 100644
+--- a/libuvc/src/main/jni/libuvc/src/frame.c
++++ b/libuvc/src/main/jni/libuvc/src/frame.c
+@@ -50,6 +50,7 @@
+  */
+ #include "libuvc/libuvc.h"
+ #include "libuvc/libuvc_internal.h"
++#include "convert-neon.h"
+ 
+ #define USE_STRIDE 1
+ /** @internal */
+@@ -593,6 +594,17 @@ uvc_error_t uvc_yuyv2rgbx(uvc_frame_t *in, uvc_frame_t *out) {
+ 	uint8_t *prgbx = out->data;
+ 	const uint8_t *prgbx_end = prgbx + out->data_bytes - PIXEL8_RGBX;
+ 
++#if defined(__ARM_NEON)
++	if (!(in->width % 16) && in->step && out->step
++			&& (size_t)in->step * in->height <= in->data_bytes
++			&& (size_t)out->step * in->height <= out->data_bytes) {
++		uint32_t row;
++		for (row = 0; row < in->height; row++)
++			neon_yuyv_to_rgbx_row((const uint8_t *)in->data + in->step * row,
++				(uint8_t *)out->data + out->step * row, in->width);
++		return UVC_SUCCESS;
++	}
++#endif
+ 	// YUYV => RGBX8888
+ #if USE_STRIDE
+ 	if (in->step && out->step && (in->step != out->step)) {
+@@ -1212,6 +1224,15 @@ uvc_error_t uvc_yuyv2iyuv420SP(uvc_frame_t *in, uvc_frame_t *out) {
+ 	const uint32_t hh = src_height < dest_height ? src_height : dest_height;
+ 	uint8_t *uv = dest + dest_width * dest_height;
+ 	int h, w;
++#if defined(__ARM_NEON)
++	if (!(width % 16)) {
++		for (h = 0; h < hh - 1; h += 2) {
++			neon_yuyv_to_nv21_rows(src + src_width * h, src + src_width * (h + 1),
++				dest + width * h, dest + width * (h + 1), uv + width * (h / 2), width);
++		}
++		return UVC_SUCCESS;
++	}
++#endif
+ 	for (h = 0; h < hh - 1; h += 2) {
+ 		uint8_t *y0 = dest + width * h;
+ 		uint8_t *y1 = y0 + width;

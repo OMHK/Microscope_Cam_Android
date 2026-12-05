@@ -12,12 +12,15 @@ licence. Their full texts follow the list.
 2. UVCCamera (libUVCCamera.so and USB monitor classes)
    Copyright (c) 2014-2017 saki (t_saki@serenegiant.com). Apache License 2.0.
    Modified for this app: jni/Application.mk, a build setting
-   (patches/libuvc-build-paths.patch).
+   (patches/libuvc-build-paths.patch), and UVCPreview.cpp, faster drawing
+   (patches/libuvc-preview-performance.patch).
 
 3. libuvc (libuvc.so)
    Copyright (C) 2010-2012 Ken Tossell; Android changes (C) 2014-2016 saki.
    BSD License.
-   Modified for this app: src/stream.c (patches/libuvc-bulk-streaming.patch).
+   Modified for this app: src/stream.c (patches/libuvc-bulk-streaming.patch);
+   src/frame.c, src/frame-mjpeg.c and the new src/convert-neon.h
+   (patches/libuvc-preview-performance.patch).
 
 4. libusb 1.0.19, Android variant (libusb100.so)
    Copyright the libusb authors. GNU Lesser General Public License 2.1.
