@@ -5,12 +5,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import android.view.LayoutInflater
@@ -22,12 +24,14 @@ import com.jiangdg.ausbc.base.CameraFragment
 import com.jiangdg.ausbc.callback.ICameraStateCallBack
 import com.jiangdg.ausbc.callback.ICaptureCallBack
 import com.jiangdg.ausbc.callback.IPreviewDataCallBack
+import com.jiangdg.ausbc.encode.AbstractProcessor
 import com.jiangdg.ausbc.camera.bean.CameraRequest
 import com.jiangdg.ausbc.render.env.RotateType
 import com.jiangdg.ausbc.widget.AspectRatioTextureView
 import com.jiangdg.ausbc.widget.IAspectRatio
 import androidx.lifecycle.lifecycleScope
 import com.omar.microscopeviewer.storage.CaptureResult
+import com.omar.microscopeviewer.settings.SettingsStore
 import com.omar.microscopeviewer.storage.MicroscopeStorage
 import com.omar.microscopeviewer.usb.UsbDeviceMonitor
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +47,7 @@ import java.io.File
 import java.io.IOException
 import java.util.Date
 import kotlin.concurrent.thread
+import kotlin.math.abs
 
 /**
  * [MicroscopeSource] backed by `ernestp/AndroidUSBCamera` (libausbc), whose
@@ -68,10 +73,19 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
     // this session (MainActivity).
     private var selectedDevice: UsbDevice? = null
 
-    // Priority: explicit pick this session > last device that streamed >
-    // first attached camera.
+    private val settings: SettingsStore by lazy { SettingsStore.get(requireContext()) }
+
+    // Priority: explicit pick this session > the camera chosen in the
+    // settings > last device that streamed > first attached camera.
     private fun targetDevice(): UsbDevice? =
-        selectedDevice ?: usbMonitor.trustedDevice() ?: usbMonitor.currentUvcDevice()
+        selectedDevice ?: launchDevice() ?: usbMonitor.trustedDevice() ?: usbMonitor.currentUvcDevice()
+
+    private fun launchDevice(): UsbDevice? {
+        val choice = settings.current.launchCamera ?: return null
+        return usbMonitor.listUvcDevices().firstOrNull {
+            it.vendorId == choice.vendorId && it.productId == choice.productId
+        }
+    }
 
     private val _state = MutableStateFlow<SourceState>(SourceState.Idle)
     override val state: StateFlow<SourceState> = _state.asStateFlow()
@@ -117,8 +131,24 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
     private fun preferredResolution(device: UsbDevice): Resolution =
         unsavedResolutions[resolutionStore.keyFor(device)]
             ?: resolutionStore.load(device)
+            ?: settings.current.defaultResolution.size
             ?: highestMjpegResolution(requireContext().applicationContext, device)
             ?: FALLBACK_RESOLUTION
+
+    override fun applyDefaultResolution() {
+        if (_recording.value != RecordingState.Idle) return
+        resolutionStore.clear()
+        unsavedResolutions.clear()
+        val available = _resolution.value.available
+        val wanted = settings.current.defaultResolution.size
+            // The list is sorted largest first.
+            ?: available.firstOrNull()
+            ?: return
+        // A camera without that exact size gets the closest in area.
+        val target = available.minByOrNull { abs(it.width * it.height - wanted.width * wanted.height) }
+            ?: return
+        setResolution(target)
+    }
 
     // Called by the library on each connect, after it has set the current
     // camera. A size the camera doesn't offer is replaced with the nearest
@@ -248,11 +278,21 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
     @Volatile private var frameCount = 0
     @Volatile private var lastFrameAt = 0L
 
+    // Used only on the library's frame thread.
+    private val frameFlip = FrameFlip()
+
     // Frames are the only proof of video: the library reports OPENED before
     // any arrive, and also when none ever will. Only called for frames that
     // match the requested size.
     private val frameListener = object : IPreviewDataCallBack {
         override fun onPreviewData(data: ByteArray?, width: Int, height: Int, format: IPreviewDataCallBack.DataFormat) {
+            // The library hands this same array on to snapshots and the
+            // video encoder, so flipping it here covers both. The screen is
+            // flipped separately, as a view transform.
+            val now = settings.current
+            if (data != null && format == IPreviewDataCallBack.DataFormat.NV21 && (now.mirror || now.upsideDown)) {
+                frameFlip.apply(data, width, height, now.mirror, now.upsideDown)
+            }
             lastFrameAt = SystemClock.elapsedRealtime()
             frameCount++
         }
@@ -375,6 +415,7 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
         val session = VideoSession(appContext, File("$basePath.mp4"), Date(), onFinished)
         videoSession = session
         _recording.value = RecordingState.Starting
+        applyVideoQuality()
         captureVideoStart(object : ICaptureCallBack {
             override fun onBegin() {
                 mainHandler.post {
@@ -399,6 +440,32 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
                 failRecording(session, "the recorder didn't start")
             }
         }, RECORD_START_TIMEOUT_MS)
+    }
+
+    // The library has no public way to set the bit rate, only the encoder it
+    // keeps to itself does. If a library change hides that, recordings simply
+    // stay at the library's own rate.
+    private fun applyVideoQuality() {
+        val size = _resolution.value.current ?: return
+        val camera = getCurrentCamera() ?: return
+        val bitRate = (libraryBitRate(size) * settings.current.videoQuality.bitRateScale).toInt()
+        runCatching {
+            val field = MultiCameraClient.ICamera::class.java.getDeclaredField("mVideoProcess")
+            field.isAccessible = true
+            (field.get(camera) as? AbstractProcessor)?.updateBitRate(bitRate)
+        }.onFailure { Log.w(TAG, "Couldn't set the video quality", it) }
+    }
+
+    // The same sum as H264EncodeProcessor's own default.
+    private fun libraryBitRate(size: Resolution): Float {
+        val base = size.width * size.height * 20 * 3 * 0.07f
+        val longSide = maxOf(size.width, size.height)
+        return base * when {
+            longSide >= 1920 -> 0.75f
+            longSide >= 1280 -> 1.2f
+            longSide >= 640 -> 1.4f
+            else -> 1f
+        }
     }
 
     override fun stopRecording() {
@@ -495,10 +562,16 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
 
     // Asks for the video's own size: the plain `bitmap` property is the
     // on-screen view size, which would downscale a 1920x1080 frame.
+    // The picture is read from before the screen's flip, so apply it here too.
     override fun currentFrameBitmap(): Bitmap? {
         if (!::previewView.isInitialized) return null
-        val size = _resolution.value.current ?: return previewView.bitmap
-        return previewView.getBitmap(size.width, size.height)
+        val size = _resolution.value.current
+        val bitmap = (if (size == null) previewView.bitmap else previewView.getBitmap(size.width, size.height))
+            ?: return null
+        val now = settings.current
+        if (!now.mirror && !now.upsideDown) return bitmap
+        val flip = Matrix().apply { setScale(if (now.mirror) -1f else 1f, if (now.upsideDown) -1f else 1f) }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, flip, false)
     }
 
     // Named *Level, not get/setBrightness — CameraFragment's own methods
@@ -511,6 +584,7 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
     override fun setContrastLevel(value: Int) { runCatching { setContrast(value) } }
 
     private companion object {
+        const val TAG = "UvcPreviewFragment"
         const val WATCHDOG_INTERVAL_MS = 8_000L
         const val TRUST_AFTER_MS = 8_000L
         const val VIDEO_CHECK_MS = 500L

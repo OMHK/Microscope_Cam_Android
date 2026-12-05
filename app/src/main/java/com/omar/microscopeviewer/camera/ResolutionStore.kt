@@ -24,5 +24,10 @@ class ResolutionStore(context: Context) {
         prefs.edit().putString(keyFor(device), "${resolution.width}x${resolution.height}").apply()
     }
 
+    /** Forgets every picked size, so each camera opens at the default again. */
+    fun clear() {
+        prefs.edit().clear().apply()
+    }
+
     fun keyFor(device: UsbDevice): String = "%04x:%04x".format(device.vendorId, device.productId)
 }

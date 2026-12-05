@@ -68,6 +68,12 @@ interface MicroscopeSource {
      */
     fun setResolution(resolution: Resolution)
 
+    /**
+     * Applies a changed default resolution: forgets the sizes picked per
+     * camera, and restarts an open camera at the new default.
+     */
+    fun applyDefaultResolution()
+
     /** Begins USB detection/permission handling and opens the camera once ready. */
     fun start()
 

@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.omar.microscopeviewer.settings.SettingsStore
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -37,8 +38,22 @@ data class CaptureResult(val uri: Uri, val relativePath: String, val displayName
 object MicroscopeStorage {
 
     private const val RELATIVE_DIR = "Pictures/MicroscopeViewer"
+    private const val MAX_NAME_LENGTH = 40
 
-    fun defaultSessionName(): String = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+    fun dateFolderName(): String = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+
+    /** The folder from the settings, or one named for today. */
+    fun defaultSessionName(context: Context): String =
+        cleanName(SettingsStore.get(context).current.folderName).ifEmpty { dateFolderName() }
+
+    /** [text] made safe to use as a file or folder name; may come back empty. */
+    fun cleanName(text: String): String = text
+        .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), " ")
+        .trim()
+        // A leading dot hides the file; "." and ".." aren't names at all.
+        .trimStart('.')
+        .take(MAX_NAME_LENGTH)
+        .trim()
 
     /**
      * Copies [sourceFile] (e.g. a temp/cache file the UVC library just
@@ -49,7 +64,7 @@ object MicroscopeStorage {
     fun insertCapture(
         context: Context,
         sourceFile: File,
-        sessionName: String = defaultSessionName()
+        sessionName: String = defaultSessionName(context)
     ): CaptureResult {
         val result = insertCapture(context, sessionName) { out ->
             sourceFile.inputStream().use { it.copyTo(out) }
@@ -67,7 +82,7 @@ object MicroscopeStorage {
     fun insertCapture(
         context: Context,
         bitmap: Bitmap,
-        sessionName: String = defaultSessionName()
+        sessionName: String = defaultSessionName(context)
     ): CaptureResult = insertCapture(context, sessionName) { out ->
         bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
     }
@@ -80,7 +95,7 @@ object MicroscopeStorage {
         context: Context,
         sourceFile: File,
         startedOn: Date,
-        sessionName: String = defaultSessionName()
+        sessionName: String = defaultSessionName(context)
     ): CaptureResult = insert(
         context, sessionName, startedOn, "mp4", "video/mp4", MediaStore.Video.Media.EXTERNAL_CONTENT_URI
     ) { out -> sourceFile.inputStream().use { it.copyTo(out) } }
@@ -99,7 +114,9 @@ object MicroscopeStorage {
         collection: Uri,
         writeBytes: (OutputStream) -> Unit
     ): CaptureResult {
-        val displayName = "${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(takenOn)}.$extension"
+        val prefix = cleanName(SettingsStore.get(context).current.filePrefix)
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(takenOn)
+        val displayName = (if (prefix.isEmpty()) stamp else "${prefix}_$stamp") + ".$extension"
         val relativePath = "$RELATIVE_DIR/$sessionName"
 
         val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

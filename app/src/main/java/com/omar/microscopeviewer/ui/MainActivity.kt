@@ -8,6 +8,8 @@ import android.hardware.usb.UsbDevice
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.Window
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -55,6 +57,21 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.ui.graphics.toArgb
+import com.omar.microscopeviewer.settings.ThemeChoice
+import com.omar.microscopeviewer.settings.SettingsStore
+import com.omar.microscopeviewer.settings.SaveNotice
+import com.omar.microscopeviewer.settings.GridLabels
+import com.omar.microscopeviewer.settings.OverlayStyle
+import androidx.compose.runtime.SideEffect
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.Icons
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -95,13 +112,28 @@ import kotlinx.coroutines.withContext
  */
 class MainActivity : FragmentActivity() {
 
+    /** Set while the volume buttons are in use; the argument is true for "up". */
+    var onVolumeKey: ((Boolean) -> Unit)? = null
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val handler = onVolumeKey
+        val isVolume = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+        if (handler == null || !isVolume) return super.dispatchKeyEvent(event)
+        // Once per press; the release and key repeats are swallowed too.
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            handler(event.keyCode == KeyEvent.KEYCODE_VOLUME_UP)
+        }
+        return true
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Phase 1 MVP requirement (design doc Section 6): screen shouldn't
         // sleep mid-inspection during active bench use.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContent {
-            MaterialTheme {
+            AppTheme(window) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     LiveViewScreen()
                 }
@@ -110,9 +142,34 @@ class MainActivity : FragmentActivity() {
     }
 }
 
+/** Light or dark colours, as set in the settings, for the app and the system bars. */
+@Composable
+private fun AppTheme(window: Window, content: @Composable () -> Unit) {
+    val store = SettingsStore.get(LocalContext.current)
+    val settings by store.settings.collectAsState()
+    val dark = when (settings.theme) {
+        ThemeChoice.System -> isSystemInDarkTheme()
+        ThemeChoice.Light -> false
+        ThemeChoice.Dark -> true
+    }
+    val colors = if (dark) darkColorScheme() else lightColorScheme()
+    SideEffect {
+        window.statusBarColor = colors.surface.toArgb()
+        window.navigationBarColor = colors.surface.toArgb()
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+    MaterialTheme(colorScheme = colors, content = content)
+}
+
 @Composable
 private fun LiveViewScreen() {
     val context = LocalContext.current
+    val store = remember { SettingsStore.get(context) }
+    val settings by store.settings.collectAsState()
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -178,8 +235,9 @@ private fun LiveViewScreen() {
     var scale by remember { mutableStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
 
-    var isFullscreen by rememberSaveable { mutableStateOf(false) }
-    var overlayVisible by remember { mutableStateOf(false) }
+    var isFullscreen by rememberSaveable { mutableStateOf(store.current.startFullScreen) }
+    // Shown at first when the app opens in full screen, so the way out is seen.
+    var overlayVisible by remember { mutableStateOf(isFullscreen) }
 
     fun setFullscreen(enabled: Boolean) {
         isFullscreen = enabled
@@ -218,8 +276,15 @@ private fun LiveViewScreen() {
         }
     }
 
+    fun announceSaved(title: String, path: String) {
+        when (store.current.saveNotice) {
+            SaveNotice.Dialog -> savedFile = title to path
+            SaveNotice.Brief -> Toast.makeText(context, title, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     fun onCaptured(result: Result<CaptureResult>) {
-        result.onSuccess { savedFile = "Snapshot saved" to it.displayPath }
+        result.onSuccess { announceSaved("Snapshot saved", it.displayPath) }
         result.onFailure {
             Toast.makeText(context, "Capture failed: ${it.message}", Toast.LENGTH_SHORT).show()
         }
@@ -240,7 +305,7 @@ private fun LiveViewScreen() {
         } else {
             recordedSeconds = 0
             fragmentRef?.startRecording { result ->
-                result.onSuccess { savedFile = "Video saved" to it.displayPath }
+                result.onSuccess { announceSaved("Video saved", it.displayPath) }
                 result.onFailure {
                     Toast.makeText(context, "Recording failed: ${it.message}", Toast.LENGTH_LONG).show()
                 }
@@ -259,6 +324,17 @@ private fun LiveViewScreen() {
                 onCaptured(withContext(Dispatchers.IO) {
                     runCatching { MicroscopeStorage.insertCapture(context.applicationContext, frozen) }
                 })
+            }
+        }
+    }
+
+    SideEffect {
+        // While the settings are open the buttons control the volume as usual.
+        (context as MainActivity).onVolumeKey = if (!settings.volumeKeys || showSettings) null else { up ->
+            if (up) {
+                if (canCapture) takeSnapshot()
+            } else {
+                if (canRecord) toggleRecording()
             }
         }
     }
@@ -353,6 +429,16 @@ private fun LiveViewScreen() {
                         }
                     }
                 }
+
+                IconButton(
+                    onClick = {
+                        availableDevices = fragmentRef?.availableDevices() ?: emptyList()
+                        showSettings = true
+                    },
+                    enabled = recordingState == RecordingState.Idle
+                ) {
+                    Icon(Icons.Filled.Settings, contentDescription = "Settings")
+                }
             }
         }
 
@@ -360,6 +446,8 @@ private fun LiveViewScreen() {
             modifier = Modifier
                 .fillMaxSize()
                 .weight(1f)
+                // A zoomed picture would otherwise spread over the buttons.
+                .clipToBounds()
                 .background(if (isFullscreen) Color.Black else Color.Transparent)
                 .pointerInput(isFullscreen) {
                     detectTapGestures {
@@ -390,7 +478,12 @@ private fun LiveViewScreen() {
                 AndroidFragment<UvcPreviewFragment>(
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y),
+                        .graphicsLayer(
+                            scaleX = if (settings.mirror) -scale else scale,
+                            scaleY = if (settings.upsideDown) -scale else scale,
+                            translationX = offset.x,
+                            translationY = offset.y
+                        ),
                     onUpdate = { fragment -> fragmentRef = fragment }
                 )
                 val frozen = frozenBitmap
@@ -403,6 +496,18 @@ private fun LiveViewScreen() {
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y)
+                    )
+                }
+                val video = resolutionState.current
+                if (video != null && settings.overlayStyle != OverlayStyle.Off) {
+                    PreviewOverlay(
+                        style = settings.overlayStyle,
+                        color = settings.overlayColor,
+                        labels = settings.gridLabels,
+                        video = video,
+                        zoom = scale,
+                        pan = offset,
+                        modifier = Modifier.fillMaxSize()
                     )
                 }
             } else {
@@ -420,11 +525,15 @@ private fun LiveViewScreen() {
 
             // Stays up in full screen after the buttons hide.
             if (recordingState is RecordingState.Recording) {
+                // Grid coordinates run along the top and left, so it moves out
+                // of their way.
+                val coordinates = settings.gridLabels != GridLabels.Off &&
+                    (settings.overlayStyle == OverlayStyle.Thirds || settings.overlayStyle == OverlayStyle.FineGrid)
                 Text(
                     text = "● REC ${formatDuration(recordedSeconds)}",
                     color = Color(0xFFFF5252),
                     modifier = Modifier
-                        .align(Alignment.TopStart)
+                        .align(if (coordinates) Alignment.BottomEnd else Alignment.TopStart)
                         .padding(12.dp)
                         .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
                         .padding(horizontal = 10.dp, vertical = 4.dp)
@@ -480,6 +589,23 @@ private fun LiveViewScreen() {
         }
     }
 
+    if (showSettings) {
+        SettingsScreen(
+            settings = settings,
+            cameras = availableDevices,
+            onChange = store::update,
+            onDefaultResolution = { picked ->
+                store.update { it.copy(defaultResolution = picked) }
+                // A frozen frame and zoom position belong to the old size.
+                frozenBitmap = null
+                scale = 1f
+                offset = Offset.Zero
+                fragmentRef?.applyDefaultResolution()
+            },
+            onClose = { showSettings = false }
+        )
+    }
+
     val saved = savedFile
     if (saved != null) {
         AlertDialog(
@@ -498,7 +624,7 @@ private fun formatDuration(seconds: Long): String = "%d:%02d".format(seconds / 6
 private fun Resolution.describe(): String = "$width×$height"
 
 private fun UsbDevice.describeLabel(): String {
-    val name = productName?.takeIf { it.isNotBlank() } ?: "USB device"
+    val name = productName?.trim()?.takeIf { it.isNotEmpty() } ?: "USB device"
     return "$name (%04x:%04x)".format(vendorId, productId)
 }
 

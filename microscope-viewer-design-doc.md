@@ -167,14 +167,17 @@ USB Video Class overview (Wikipedia).
   snapshot shows a small confirmation dialog naming the save path — no
   separate Gallery screen (cut 2026-09-08; system Gallery/Photos app covers
   browsing since captures already go through MediaStore)
-- **Settings**: default resolution/fps, storage location, overlay toggles,
-  naming convention
+- **Settings** (gear button, disabled while recording): theme, overlay,
+  mirror/flip, start in full screen, session folder and file name prefix,
+  default resolution, camera to open first, video quality, save notice,
+  volume buttons, version and licenses. Details in Section 12, step 7
 
 ## 9. File Naming Convention
 
 `Pictures/MicroscopeViewer/<session-name>/<yyyyMMdd_HHmmss>.jpg`
 (and `.mp4` for video). Default session name is date-based if the user hasn't
-picked/created one.
+picked/created one. An optional prefix from the settings gives
+`<prefix>_<yyyyMMdd_HHmmss>.jpg`.
 
 ## 10. Non-Functional Requirements
 
@@ -503,7 +506,8 @@ picked/created one.
    2026-09-08**: see Section 11 item 1. Confirmed non-functional on the
    M13; UI removed, plumbing kept for a possible future camera. Skip
    straight to step 5.
-5. Video recording — **built 2026-12-04, tested on the capture card.**
+5. Video recording — **built 2026-12-04, tested on the capture card and
+   the M13.**
    Record button (toolbar row and full screen) using `libausbc`'s H.264
    `captureVideoStart()`; silent MP4 (`AudioSource.NONE`) written to cache,
    then copied to `Pictures/MicroscopeViewer/<date>/<start time>.mp4`.
@@ -516,9 +520,58 @@ picked/created one.
    - Leaving the app mid-recording first kept recording in the background.
      Fixed with `onStop()` in `UvcPreviewFragment`; verified twice with
      Home (file saved while in background, dialog shown on return).
-   - Frame rate is set by the preview pipeline, not the encoder: on the
-     bench tablet about 13 fps at 1920×1080 and 25 fps at 1280×720, with or
-     without recording.
-   - Not yet tested: unplugging mid-recording; recording from the M13.
-6. Session/project organization + overlays
-7. Reconnect handling, settings screen, polish
+   - The preview was choppy: on the bench tablet about 13 fps (capture
+     card) and 18 fps (M13) at 1920×1080. Timers on the M13 (30 fps source)
+     showed one thread spending 27 ms decoding MJPEG and 28 ms in scalar
+     colour conversion per frame. Fixed 2026-12-06 with NEON converters and
+     drawing straight into the window
+     (`patches/libuvc-preview-performance.patch`; converters compared byte
+     for byte with the C loops on the tablet). M13: 30 fps preview at all
+     four resolutions, about 27 fps recorded at 1920×1080 (was 17). Capture
+     card: about 25 fps preview (was 13) and 23 fps recorded (was 12) at
+     1920×1080, and about 50 fps preview at lower resolutions (720p was 26);
+     all ten resolutions correct.
+   - Recorded video looks slightly more saturated than a snapshot of the
+     same scene (the camera's full-range colour is probably read as limited
+     range). Not changed.
+   - M13, 2026-12-06: a 9.5 minute 1920×1080 recording (277 MB, about
+     17 fps, no gaps over 0.5 s, no decode errors) was ended by unplugging
+     the camera. The file was saved, no temp file was left, and the preview
+     came back after replugging.
+   - Not yet tested: unplugging the capture card mid-recording.
+6. Session/project organization + overlays — **covered by the settings
+   screen** (session folder, file name prefix, crosshair and grids).
+7. Reconnect handling, settings screen, polish. Settings screen **built
+   2026-12-06, tested on the capture card and the M13.**
+   - View: theme (follow tablet, light, dark); overlay (off, crosshair, 3×3,
+     fine grid) in four colors, on screen only; mirror and upside down, which
+     apply to the picture, photos and videos (the NV21 frame is flipped in
+     place before the encoder reads it); start in full screen. 90° rotation
+     is not offered.
+   - Grid coordinates (asked for 2026-12-06): off, letters across with
+     numbers down, or the reverse. The grids fill the picture exactly (fine
+     grid: 8 rows; 14 columns at 16:9, 10 at 4:3). A grid with coordinates
+     follows pinch zoom, its labels staying at the visible edges; without
+     them it sits still on the screen. Zoom following was checked with a
+     temporary fixed zoom, not by pinching.
+   - Fixed alongside: a zoomed picture spread over the top bar and hid the
+     buttons (the preview area is now clipped).
+   - Saving: session folder name and file name prefix, with autocorrect off
+     (the keyboard turned "M13 test" into "M13 testi").
+   - Camera: default resolution (replaces per-camera picks); camera to open
+     first. Only one camera could be plugged in during testing, so choosing
+     between two is untested; with the first-choice camera unplugged, the
+     other one opens as usual.
+   - Recording: Small, Standard, High scale the library's bit rate (set by
+     reflection on `mVideoProcess`; the app isn't minified). At 1920×1080 on
+     a still scene: about 31, 44 and 68 MB per minute on the capture card and
+     32, 47 and 71 on the M13. Android enforces a minimum bit rate, so Small
+     asks for 3.3 Mbps and gets 4.7.
+   - Capture: dialog or brief message after saving; volume up takes a photo,
+     volume down starts and stops recording.
+   - The screen is a layer in the main window, not a Compose `Dialog`: a
+     full-screen dialog's content doesn't shrink for the keyboard, which
+     covered the text fields. The activity uses `adjustResize`.
+   - Seen once: the first launch after installing an update (which kills the
+     app mid-stream) showed no video from the capture card; restarting the
+     app fixed it.
