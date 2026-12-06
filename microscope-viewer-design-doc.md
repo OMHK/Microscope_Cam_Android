@@ -575,3 +575,16 @@ picked/created one. An optional prefix from the settings gives
    - Seen once: the first launch after installing an update (which kills the
      app mid-stream) showed no video from the capture card; restarting the
      app fixed it.
+
+8. **Releases and polish (2026-12-06).** v0.2.0 (recording, settings, speed
+   fix) and v0.2.1 are published, both debug-signed with the same key so each
+   installs over the last. v0.2.1 adds the launcher icon (adaptive, with a
+   themed monochrome layer; source art in `art/logo.png`), renames the app to
+   "Microscope Cam Viewer" (the picture folder is still `MicroscopeViewer`),
+   and shows "disconnected" when the app starts with nothing plugged in. The
+   permission watchdog also acts on `Disconnected`, so a camera plugged in
+   later is still opened. Tested on the capture card with the exact APK
+   (no camera at launch, then plug in, photo, recording); not on the M13.
+   A Play Store release would need a release signing key, a newer target SDK
+   and a privacy policy, and users on debug-signed builds would have to
+   uninstall first.
