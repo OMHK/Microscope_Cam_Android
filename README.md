@@ -40,6 +40,12 @@ gradle -p Microscope_Cam_Android :app:assembleDebug
 Each folder needs a `local.properties` pointing at your Android SDK
 (`sdk.dir=...`).
 
+## Support
+
+The app is free. If it is useful to you, you can support its development
+through [GitHub Sponsors](https://github.com/sponsors/OMHK) or
+[Ko-fi](https://ko-fi.com/omarsfablab).
+
 ## License
 
 The app's own code is released under the [MIT License](LICENSE).
