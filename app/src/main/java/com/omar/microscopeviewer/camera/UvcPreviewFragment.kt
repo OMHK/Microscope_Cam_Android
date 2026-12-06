@@ -354,7 +354,10 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
                 delay(WATCHDOG_INTERVAL_MS)
                 // Never re-request a camera that is already open.
                 if (videoJob?.isActive == true) continue
-                if (_state.value is SourceState.Opening || _state.value is SourceState.Idle) {
+                // Disconnected too: the app can start with nothing plugged in,
+                // and a camera plugged in later must still be picked up.
+                val state = _state.value
+                if (state is SourceState.Opening || state is SourceState.Idle || state is SourceState.Disconnected) {
                     targetDevice()?.let { requestPermission(it) }
                 }
             }
@@ -363,7 +366,9 @@ class UvcPreviewFragment : CameraFragment(), MicroscopeSource {
 
     override fun start() {
         if (_state.value !is SourceState.Streaming) {
-            _state.value = SourceState.Opening
+            // With nothing plugged in there is nothing to open.
+            _state.value =
+                if (usbMonitor.currentUvcDevice() == null) SourceState.Disconnected else SourceState.Opening
         }
         restartWatchdog()
     }

@@ -226,7 +226,7 @@ private fun CaptureSettings(settings: AppSettings, onChange: ((AppSettings) -> A
 private fun About(onShowLicenses: () -> Unit) {
     val context = LocalContext.current
     Section("About") {
-        Text("Microscope Viewer ${context.versionName()}")
+        Text("Microscope Cam Viewer ${context.versionName()}")
         OutlinedButton(onClick = onShowLicenses) { Text("Licenses") }
     }
 }

@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="art/logo.png" alt="Microscope Cam Viewer" width="360">
+</p>
+
 # Microscope_Cam_Android
 
-Android app (Kotlin, Jetpack Compose) that shows a USB (UVC) microscope or
+Microscope Cam Viewer is an Android app (Kotlin, Jetpack Compose) that shows a USB (UVC) microscope or
 HDMI capture card on a tablet over USB-OTG. History, decisions and status are
 in [microscope-viewer-design-doc.md](microscope-viewer-design-doc.md).
 
